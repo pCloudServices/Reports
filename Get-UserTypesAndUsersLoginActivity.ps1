@@ -1,42 +1,64 @@
-﻿<#
+<#
 .SYNOPSIS
     Privilege Cloud License Capacity User Report
+
 .DESCRIPTION
-    This PowerShell script generates a comprehensive report of users consuming resources in the Privilege Cloud for a given tenant URL. The report includes information about users of different types and their last login dates. Additionally, it identifies users who have been inactive for more than a specified number of days.
+    This PowerShell script generates a comprehensive report of users consuming resources in the Privilege Cloud for a given tenant URL.
+    The report includes information about users of different types and their last login dates.
+    Additionally, it identifies users who have been inactive for more than a specified number of days.
+    It also detects and reports users returned by the API without an assigned UserType.
+
 .PARAMETER PortalURL
     Specifies the URL of the Privilege Cloud tenant.
     Example: https://<subdomain>.cyberark.cloud
+
 .PARAMETER InactiveDays
     Specifies the number of days to consider users as inactive.
     Default value: 60
+
 .PARAMETER ExportToCSV
     Specifies whether to export the results to a CSV file or print them in PowerShell.
-    If this switch is specified, the results will be exported to a CSV file.
+    If this switch is specified, the results will be exported to CSV files.
+
 .PARAMETER GetSpecificUserTypes
-    Specifies the user types you want to get a report on.
-    Default values: EPVUser, EPVUserLite, BasicUser, ExtUser, CPM, PSM, AppProvider
+    Specifies the UserTypes you want to get a report on.
+    Default values: EPVUser, EPVUserLite, BasicUser, ExtUser, BizUser, AIMAccount, AppProvider, CCP, CCPEndpoints, CPM, PSM
+
 .PARAMETER ReportType
     Specifies the type of report to generate.
     Valid values are 'CapacityReport' and 'DetailedReport'.
-    Default value: CapacityReport
+
+.PARAMETER Credentials
+    Specifies a user with the relevant permissions.
+
+.PARAMETER ForceAuthType
+    Specifies the authentication type.
+    Valid values are 'cyberark' and 'identity'.
+
 .EXAMPLE
-    .\PrivilegeCloudConsumedUserReport.ps1 -PortalURL "https://<subdomain>.cyberark.cloud" -AuthType "cyberark" -InactiveDays 90 -ExportToCSV -GetSpecificUserTypes EPVUser, BasicUser -ReportType DetailedReport
-    Generates a detailed report for EPVUser and BasicUser types in the Privilege Cloud, considering users inactive if their last login date is older than 90 days. The results will be exported to a CSV file.
+    .\PrivilegeCloudConsumedUserReport.ps1 -PortalURL "https://<subdomain>.cyberark.cloud" -InactiveDays 90 -ExportToCSV -GetSpecificUserTypes EPVUser, BasicUser -ReportType DetailedReport
 #>
+
 param(
     [Parameter(Mandatory = $true, HelpMessage = "Specify the URL of the Privilege Cloud tenant (e.g., https://<subdomain>.cyberark.cloud)")]
     [string]$PortalURL,
+
     [Parameter(Mandatory = $false, HelpMessage = "Specify the number of days to consider users as inactive.")]
     [int]$InactiveDays = 60,
+
     [switch]$ExportToCSV,
-    [Parameter(Mandatory=$false, HelpMessage="Specify the UserTypes you want to get a report on.")]
+
+    [Parameter(Mandatory = $false, HelpMessage = "Specify the UserTypes you want to get a report on.")]
     [ValidateSet("EPVUser", "EPVUserLite", "BasicUser", "ExtUser", "BizUser", "AIMAccount", "AppProvider", "CCP", "CCPEndpoints", "CPM", "PSM")]
     [string[]]$GetSpecificuserTypes = @("EPVUser", "EPVUserLite", "BasicUser", "ExtUser", "BizUser", "AIMAccount", "AppProvider", "CCP", "CCPEndpoints", "CPM", "PSM"),
+
     [Parameter(Mandatory = $false, HelpMessage = "Specify the type of report to generate. Valid values are 'CapacityReport' and 'DetailedReport'.")]
     [ValidateSet("DetailedReport", "CapacityReport")]
     [string]$ReportType,
+
     [Parameter(Mandatory = $true, HelpMessage = "Specify a User with the relevant permissions. See readme if you need help.")]
     [PSCredential]$Credentials,
+
     [ValidateSet("cyberark","identity")]
     [string]$ForceAuthType
 )
@@ -45,33 +67,36 @@ param(
 $mainModule = "Import_AllModules.psm1"
 
 $modulePaths = @(
-"..\\PS-Modules\\$mainModule",
-"..\\..\\PS-Modules\\$mainModule",
-".\\PS-Modules\\$mainModule", 
-".\\$mainModule"
-"..\\$mainModule"
-".\\..\\$mainModule"
-"..\\..\\$mainModule"
+    "..\\PS-Modules\\$mainModule",
+    "..\\..\\PS-Modules\\$mainModule",
+    ".\\PS-Modules\\$mainModule",
+    ".\\$mainModule",
+    "..\\$mainModule",
+    ".\\..\\$mainModule",
+    "..\\..\\$mainModule"
 )
 
 foreach ($modulePath in $modulePaths) {
-
     if (Test-Path $modulePath) {
         try {
             Import-Module $modulePath -ErrorAction Stop -DisableNameChecking -Force
-        } catch {
+        }
+        catch {
             Write-Host "Failed to import module from $modulePath. Error: $_"
             Write-Host "check that you copied the PS-Modules folder correctly."
             Pause
             Exit
         }
-     }
+    }
 }
 
 $ScriptLocation = Split-Path -Parent $MyInvocation.MyCommand.Path
 $global:LOG_FILE_PATH = "$ScriptLocation\_Get-UserTypesAndUsersLoginActivity.log"
 
 [int]$scriptVersion = 10
+
+# Track whether users with missing UserType were already handled/exported
+$script:MissingUserTypeHandled = $false
 
 # PS Window title
 $Host.UI.RawUI.WindowTitle = "Privilege Cloud License Capacity User Report"
@@ -86,57 +111,50 @@ if ($ExportToCSV.IsPresent) {
     }
 }
 
-
-
-Function CalcLicenseInfo() {
+function CalcLicenseInfo {
     param(
         [string]$licenseInfo
     )
-    
-$formats = @(
-    "M/d/yyyy h:mm:ss tt",    # NA
-    "MM/dd/yyyy hh:mm:ss tt", # NA with leading zeros
-    "d/M/yyyy HH:mm:ss",      # EU STD without leading zeros
-    "dd/M/yyyy HH:mm:ss",     # EU STD with/without leading zeros
-    "dd/MM/yyyy HH:mm:ss",    # EU STD with leading zeros
-    "dd-MM-yyyy HH:mm:ss",    # India
-    "yyyy/MM/dd HH:mm:ss",    # East Asia (Japan, China, Korea)
-    "yyyy-MM-dd HH:mm:ss",    # ISO 8601
-    "dd.MM.yyyy HH:mm:ss",    # Central Europe (Germany, Austria, Switzerland, Russia)
-    "d.M.yyyy H:mm:ss",       # Short format without leading zeros (Some parts of Europe)
-    "dd/MM/yyyy h:mm:ss tt",  # UK, Ireland, Australia
-    "MM-dd-yyyy HH:mm:ss",    # Philippines
-    "yyyyMMdd HH:mm:ss",      # Compact form
-    "d/M/yyyy h:mm:ss tt",    # Short format without leading zeros
-    "M-d-yyyy hh:mm:ss tt",   # Variations with dash separator
-    "d-M-yyyy HH:mm:ss",      # Variations with/without leading zeros and 24-hour format
-    "d/MM/yyyy h:mm tt",      # Without seconds
-    "M/dd/yyyy HH:mm:ss",     # Variations with/without leading zeros and 24-hour format
-    "MM/dd/yyyy H:mm:ss",     # Variations with leading zeros and 24-hour format
-    "d-M-yyyy hh:mm:ss tt",   # 12-hour format variations with/without leading zeros
-    "MM-d-yyyy hh:mm:ss tt",  # 12-hour format variations with leading zeros
-    "M.d.yyyy hh:mm:ss tt",   # Dot separator variations
-    "dd.MM.yyyy h:mm:ss tt",  # Dot separator variations with leading zeros
-    "MM.dd.yyyy HH:mm:ss",    # Dot separator variations with 24-hour format
-    "d.M.yyyy HH:mm:ss",      # 24-hour format variations with/without leading zeros
-    "yyyy.MM.dd HH:mm:ss",    # ISO variations with dot separator
-    "yyyy-MM.dd HH:mm:ss tt", # ISO variations with mixed separators
-    "yyyy/MM.dd hh:mm:ss tt" # ISO variations with mixed separators and 12-hour format
 
-)
+    $formats = @(
+        "M/d/yyyy h:mm:ss tt",    # NA
+        "MM/dd/yyyy hh:mm:ss tt", # NA with leading zeros
+        "d/M/yyyy HH:mm:ss",      # EU STD without leading zeros
+        "dd/M/yyyy HH:mm:ss",     # EU STD with/without leading zeros
+        "dd/MM/yyyy HH:mm:ss",    # EU STD with leading zeros
+        "dd-MM-yyyy HH:mm:ss",    # India
+        "yyyy/MM/dd HH:mm:ss",    # East Asia (Japan, China, Korea)
+        "yyyy-MM-dd HH:mm:ss",    # ISO 8601
+        "dd.MM.yyyy HH:mm:ss",    # Central Europe
+        "d.M.yyyy H:mm:ss",       # Short format without leading zeros
+        "dd/MM/yyyy h:mm:ss tt",  # UK, Ireland, Australia
+        "MM-dd-yyyy HH:mm:ss",    # Philippines
+        "yyyyMMdd HH:mm:ss",      # Compact form
+        "d/M/yyyy h:mm:ss tt",    # Short format without leading zeros
+        "M-d-yyyy hh:mm:ss tt",   # Variations with dash separator
+        "d-M-yyyy HH:mm:ss",      # Variations with/without leading zeros and 24-hour format
+        "d/MM/yyyy h:mm tt",      # Without seconds
+        "M/dd/yyyy HH:mm:ss",     # Variations with/without leading zeros and 24-hour format
+        "MM/dd/yyyy H:mm:ss",     # Variations with leading zeros and 24-hour format
+        "d-M-yyyy hh:mm:ss tt",   # 12-hour format variations with/without leading zeros
+        "MM-d-yyyy hh:mm:ss tt",  # 12-hour format variations with leading zeros
+        "M.d.yyyy hh:mm:ss tt",   # Dot separator variations
+        "dd.MM.yyyy h:mm:ss tt",  # Dot separator variations with leading zeros
+        "MM.dd.yyyy HH:mm:ss",    # Dot separator variations with 24-hour format
+        "d.M.yyyy HH:mm:ss",      # 24-hour format variations with/without leading zeros
+        "yyyy.MM.dd HH:mm:ss",    # ISO variations with dot separator
+        "yyyy-MM.dd HH:mm:ss tt", # ISO variations with mixed separators
+        "yyyy/MM.dd hh:mm:ss tt"  # ISO variations with mixed separators and 12-hour format
+    )
 
+    $currentCulture = [System.Globalization.CultureInfo]::CurrentCulture
 
-    # Get the current culture of the system
-	$currentCulture = [System.Globalization.CultureInfo]::CurrentCulture
-
-	# Check if the current culture is any variation of English
-	if ($currentCulture.TwoLetterISOLanguageName -like "en*") {
-		# If it's any variation of English, use the InvariantCulture
-		$provider = [System.Globalization.CultureInfo]::InvariantCulture
-	} else {
-		# If it's not any variation of English, use the current culture
-		$provider = $currentCulture
-	}
+    if ($currentCulture.TwoLetterISOLanguageName -like "en*") {
+        $provider = [System.Globalization.CultureInfo]::InvariantCulture
+    }
+    else {
+        $provider = $currentCulture
+    }
 
     $parsedSuccessfully = $false
     foreach ($format in $formats) {
@@ -144,8 +162,8 @@ $formats = @(
             $licenseExpirationDate = [DateTime]::ParseExact($licenseInfo, $format, $provider)
             $parsedSuccessfully = $true
             break
-        } catch {
-            # Do nothing; just try the next format
+        }
+        catch {
         }
     }
 
@@ -154,16 +172,14 @@ $formats = @(
         return
     }
 
-    # Convert to local time
     $global:licenseExpirationDateLocal = $licenseExpirationDate.ToLocalTime()
 
-    # Calculate the difference in days between the current date and the license expiration date
     $currentDate = Get-Date
     $daysToExpiration = ($licenseExpirationDateLocal - $currentDate).Days
-    
-    # Set the color based on the number of days to expiration
+
     $global:lessThanXDays = ""
     $global:Alertcolor = "Green"
+
     if ($daysToExpiration -le 30) {
         $global:Alertcolor = "Yellow"
         $global:lessThanXDays = "Less than $daysToExpiration days remaining!"
@@ -171,158 +187,215 @@ $formats = @(
     if ($daysToExpiration -le 15) {
         $global:Alertcolor = "Red"
         $global:lessThanXDays = "Less than $daysToExpiration days remaining!"
-    }   
+    }
 }
 
+function Get-LicenseCapacityReport {
+    param(
+        [string]$vaultIp,
+        [string[]]$GetSpecificuserTypes
+    )
 
+    $VaultOperationFolderInside = "$PSScriptRoot\VaultOperationsTester"
+    $VaultOperationFolderOneUp = "$(Split-Path $PSScriptRoot)\VaultOperationsTester"
+    $VaultOperationFolderTwoUp = "$(Split-Path (Split-Path $PSScriptRoot))\VaultOperationsTester"
 
+    if (Test-Path -Path "$VaultOperationFolderInside\VaultOperationsTester.exe") {
+        $VaultOperationFolder = $VaultOperationFolderInside
+    }
+    elseif (Test-Path -Path "$VaultOperationFolderOneUp\VaultOperationsTester.exe") {
+        $VaultOperationFolder = $VaultOperationFolderOneUp
+    }
+    elseif (Test-Path -Path "$VaultOperationFolderTwoUp\VaultOperationsTester.exe") {
+        $VaultOperationFolder = $VaultOperationFolderTwoUp
+    }
+    else {
+        Write-Host "Required file 'VaultOperationsTester.exe' doesn't exist in expected folders: `n- `"$VaultOperationFolderInside`" `n- `"$VaultOperationFolderOneUp`" `n- `"$VaultOperationFolderTwoUp`". Make sure you get the latest version and extract it correctly from zip." -ForegroundColor Red
+        Pause
+        return
+    }
 
-Function Get-LicenseCapacityReport(){
-param(
- [string]$vaultIp,
- [string[]]$GetSpecificuserTypes
-)
-$VaultOperationFolderInside = "$PSScriptRoot\VaultOperationsTester"
-$VaultOperationFolderOneUp = "$(Split-Path $PSScriptRoot)\VaultOperationsTester"
-$VaultOperationFolderTwoUp = "$(Split-Path (Split-Path $PSScriptRoot))\VaultOperationsTester"
+    $stdoutFile = "$VaultOperationFolder\Log\stdout.log"
+    $LOG_FILE_PATH_CasosArchive = "$VaultOperationFolder\Log\old"
+    $specificUserTypesString = $GetSpecificuserTypes -join ','
 
+    $redistributables = @(
+        @{ Name = "Microsoft Visual C++ 2022 X86*"; Path = "$VaultOperationFolder\vc_redist.x86.exe" },
+        @{ Name = "Microsoft Visual C++ 2022 X64*"; Path = "$VaultOperationFolder\vc_redist.x64.exe" }
+    )
 
-if (Test-Path -Path "$VaultOperationFolderInside\VaultOperationsTester.exe") {
-    $VaultOperationFolder = $VaultOperationFolderInside
-} elseif (Test-Path -Path "$VaultOperationFolderOneUp\VaultOperationsTester.exe") {
-    $VaultOperationFolder = $VaultOperationFolderOneUp
-} elseif (Test-Path -Path "$VaultOperationFolderTwoUp\VaultOperationsTester.exe") {
-    $VaultOperationFolder = $VaultOperationFolderTwoUp
-} else {
-    Write-Host "Required file 'VaultOperationsTester.exe' doesn't exist in expected folders: `n- `"$VaultOperationFolderInside`" `n- `"$VaultOperationFolderOneUp`" `n- `"$VaultOperationFolderTwoUp`". Make sure you get the latest version and extract it correctly from zip." -ForegroundColor Red
-    Pause
-    Return
-}
+    foreach ($redis in $redistributables) {
+        if ((Get-CimInstance -Class win32_product | Where-Object { $_.Name -like $redis.Name }) -eq $null) {
+            Write-LogMessage -type Info -MSG "Installing Redis++ from $($redis.Path)..." -Early
+            Start-Process -FilePath $redis.Path -ArgumentList "/install /passive /norestart" -Wait
+        }
+    }
 
-$stdoutFile = "$VaultOperationFolder\Log\stdout.log"
-$LOG_FILE_PATH_CasosArchive = "$VaultOperationFolder\Log\old"
+    if (Test-Path $LOG_FILE_PATH_CasosArchive) {
+        if (Get-ChildItem $LOG_FILE_PATH_CasosArchive | Measure-Object -Property length -Sum | Where-Object { $_.sum -gt 5MB }) {
+            Write-Host "Archive log folder is getting too big, deleting it." -ForegroundColor Gray
+            Write-Host "Deleting $LOG_FILE_PATH_CasosArchive" -ForegroundColor Gray
+            Remove-Item $LOG_FILE_PATH_CasosArchive -Recurse -Force
+        }
+    }
 
-$specificUserTypesString = $GetSpecificuserTypes -join ','
+    New-Item -Path $stdoutFile -Force | Out-Null
 
-        $redistributables = @(
-            #@{ Name = "Microsoft Visual C++ 2013 x86*"; Path = "$VaultOperationFolder\vcredist_x86.exe" }, #2013 obsolete
-            @{ Name = "Microsoft Visual C++ 2022 X86*"; Path = "$VaultOperationFolder\vc_redist.x86.exe" }, #2015-2022 86bit
-            @{ Name = "Microsoft Visual C++ 2022 X64*"; Path = "$VaultOperationFolder\vc_redist.x64.exe" } #2015-2022 64bit
-        )
-        
-        # Loop through each redistributable and check if it's installed
-        foreach ($redis in $redistributables) {
-            if ((Get-CimInstance -Class win32_product | where {$_.Name -like $redis.Name}) -eq $null) {
-                Write-LogMessage -type Info -MSG "Installing Redis++ from $($redis.Path)..." -Early
-                Start-Process -FilePath $redis.Path -ArgumentList "/install /passive /norestart" -Wait
+    $process = Start-Process -FilePath "$VaultOperationFolder\VaultOperationsTester.exe" -ArgumentList "$($Credentials.UserName) $($Credentials.GetNetworkCredential().Password) $VaultIP GetLicense $specificUserTypesString" -WorkingDirectory "$VaultOperationFolder" -NoNewWindow -PassThru -Wait -RedirectStandardOutput $stdoutFile
+    $stdout = (Get-Content $stdoutFile)
+
+    if ($process.ExitCode -ne 0) {
+        Write-Host "-----------------------------------------"
+        $stdout | Select-String -Pattern 'Extra details' -NotMatch | Write-Host -ForegroundColor Red
+        Write-Host "$($stdout | Select-String -Pattern 'Extra details')" -ForegroundColor Red
+        Write-Host "Failed" -ForegroundColor Red
+        Write-Host "-----------------------------------------"
+        Write-Host "More detailed log can be found here: $VaultOperationFolder\Log\Casos.Error.log"
+    }
+    else {
+        $usersInfo = @()
+        $currentUserInfo = $null
+
+        foreach ($line in $stdout) {
+            $trimmedLine = $line.Trim()
+
+            if ($trimmedLine -eq "Connecting to the vault...") {
+                $currentUserInfo = @{
+                    "Name" = $null
+                    "UserType Description" = $null
+                    "Licensed Users" = $null
+                    "Existing Users" = $null
+                    "Currently Logged On Users" = $null
+                }
             }
-        }              
-        #Cleanup log file if it gets too big
-        if (Test-Path $LOG_FILE_PATH_CasosArchive)
-        {
-            if (Get-ChildItem $LOG_FILE_PATH_CasosArchive | measure -Property length -Sum | where { $_.sum -gt 5MB })
-            {
-                Write-Host "Archive log folder is getting too big, deleting it." -ForegroundColor Gray
-                write-host "Deleting $LOG_FILE_PATH_CasosArchive"  -ForegroundColor Gray
-                Remove-Item $LOG_FILE_PATH_CasosArchive -Recurse -Force
+            elseif ($trimmedLine.StartsWith("Name: ")) {
+                $currentUserInfo["Name"] = $trimmedLine -replace "Name: "
+            }
+            elseif ($trimmedLine.StartsWith("UserType Description: ")) {
+                $currentUserInfo["UserType Description"] = $trimmedLine -replace "UserType Description: "
+            }
+            elseif ($trimmedLine.StartsWith("Licensed Users: ")) {
+                $currentUserInfo["Licensed Users"] = $trimmedLine -replace "Licensed Users: "
+            }
+            elseif ($trimmedLine.StartsWith("Existing Users: ")) {
+                $currentUserInfo["Existing Users"] = $trimmedLine -replace "Existing Users: "
+            }
+            elseif ($trimmedLine.StartsWith("Currently Logged On Users: ")) {
+                $currentUserInfo["Currently Logged On Users"] = $trimmedLine -replace "Currently Logged On Users: "
+                $usersInfo += New-Object PSObject -Property $currentUserInfo
+            }
+            elseif ($trimmedLine.StartsWith("License Expiration Date: ")) {
+                $licenseInfo = $trimmedLine -replace "License Expiration Date: "
             }
         }
-        
-        #create log file
-        New-Item -Path $stdoutFile -Force | Out-Null
 
+        CalcLicenseInfo -licenseInfo $licenseInfo
+        Write-Host "License Expiration Date: $licenseExpirationDateLocal $lessThanXDays" -ForegroundColor $Alertcolor
+        $usersInfo | Select-Object Name, "UserType Description", "Licensed Users", "Existing Users", "Currently Logged On Users" | Format-Table -AutoSize | Out-Host
+        Write-Host "-------------------------------------------------------------"
 
-        $process = Start-Process -FilePath "$VaultOperationFolder\VaultOperationsTester.exe" -ArgumentList "$($Credentials.UserName) $($Credentials.GetNetworkCredential().Password) $VaultIP GetLicense $specificUserTypesString" -WorkingDirectory "$VaultOperationFolder" -NoNewWindow -PassThru -Wait -RedirectStandardOutput $stdoutFile
-        #$Credentials = $null
-        $stdout = (gc $stdoutFile)
-            if($process.ExitCode -ne 0){
-                Write-Host "-----------------------------------------"
-                $stdout | Select-String -Pattern 'Extra details' -NotMatch | Write-Host -ForegroundColor red
-                Write-Host "$($stdout | Select-String -Pattern 'Extra details')" -ForegroundColor Red
-                Write-Host "Failed" -ForegroundColor Red
-                Write-Host "-----------------------------------------"
-                Write-Host "More detailed log can be found here: $VaultOperationFolder\Log\Casos.Error.log"
+        if (-not $ExportToCSV.IsPresent) {
+            $ExportCSVChoice = Get-Choice -Title "Export Results to CSV" -Options "Yes","No" -DefaultChoice 2
+
+            if ($ExportCSVChoice -eq "Yes") {
+                $csvFilePath = "$ExportDir\LicenseCapacityReport.csv"
+                $usersInfo | Select-Object Name, "UserType Description", "Licensed Users", "Existing Users", "Currently Logged On Users" | Export-Csv -Path $csvFilePath -NoTypeInformation -Force
+                Write-Host "Results exported to $csvFilePath" -ForegroundColor Cyan
+
+                $licenseFilePath = "$ExportDir\LicenseExpirationDate.txt"
+                "License Expiration Date: $licenseExpirationDateLocal" | Out-File $licenseFilePath -Force
+                Write-Host "License exported to $licenseFilePath" -ForegroundColor Cyan
             }
-            Else{
-                $usersInfo = @()
-                $currentUserInfo = $null
-                
-                # extract information for each user
-                foreach ($line in $stdout) {
-                    $trimmedLine = $line.Trim()
-                    
-                    if ($trimmedLine -eq "Connecting to the vault...") {
-                        # Reset the user information when we find the start marker
-                        $currentUserInfo = @{
-                            "Name" = $null
-                            "UserType Description" = $null
-                            "Licensed Users" = $null
-                            "Existing Users" = $null
-                            "Currently Logged On Users" = $null
-                        }
-                    }
-                    elseif ($trimmedLine.StartsWith("Name: ")) {
-                        $currentUserInfo["Name"] = $trimmedLine -replace "Name: "
-                    }
-                    elseif ($trimmedLine.StartsWith("UserType Description: ")) {
-                        $currentUserInfo["UserType Description"] = $trimmedLine -replace "UserType Description: "
-                    }
-                    elseif ($trimmedLine.StartsWith("Licensed Users: ")) {
-                        $currentUserInfo["Licensed Users"] = $trimmedLine -replace "Licensed Users: "
-                    }
-                    elseif ($trimmedLine.StartsWith("Existing Users: ")) {
-                        $currentUserInfo["Existing Users"] = $trimmedLine -replace "Existing Users: "
-                    }
-                    elseif ($trimmedLine.StartsWith("Currently Logged On Users: ")) {
-                        $currentUserInfo["Currently Logged On Users"] = $trimmedLine -replace "Currently Logged On Users: "
-                        # Once we have all the required information, add the user object to the array
-                        $usersInfo += New-Object PSObject -Property $currentUserInfo
-                    }
-                    elseif ($trimmedLine.StartsWith("License Expiration Date: ")) {
-                        $licenseInfo = $trimmedLine -replace "License Expiration Date: "
-                    }
-                }
-                
-                # Output
-                CalcLicenseInfo -licenseInfo $licenseInfo
-                Write-Host "License Expiration Date: $licenseExpirationDateLocal $lessThanXDays" -ForegroundColor $Alertcolor
-                $usersInfo | Select-Object Name, "UserType Description", "Licensed Users", "Existing Users", "Currently Logged On Users" | Format-Table -AutoSize | Out-Host
-                Write-Host "-------------------------------------------------------------"
-                # Export the results to a CSV file
-                # If ExportToCSV flag not present, offer it via popup as reminder
-                if (-Not $ExportToCSV.IsPresent) {
-                    $ExportCSVChoice = Get-Choice -Title "Export Results to CSV" -Options "Yes","No" -DefaultChoice 2
+        }
+        else {
+            $csvFilePath = "$ExportDir\LicenseCapacityReport.csv"
+            $usersInfo | Select-Object Name, "UserType Description", "Licensed Users", "Existing Users", "Currently Logged On Users" | Export-Csv -Path $csvFilePath -NoTypeInformation -Force
+            Write-Host "Results exported to $csvFilePath" -ForegroundColor Cyan
 
-                    if ($ExportCSVChoice -eq "Yes") {
-                        $csvFilePath = "$ExportDir\LicenseCapacityReport.csv"
-                        $usersInfo | Select-Object Name, "UserType Description", "Licensed Users", "Existing Users", "Currently Logged On Users" | Export-Csv -Path $csvFilePath -NoTypeInformation -Force
-                        Write-Host "Results exported to $csvFilePath" -ForegroundColor Cyan
-                        # Write license info to a text file
-                        $licenseFilePath = "$ExportDir\LicenseExpirationDate.txt"
-                        "License Expiration Date: $licenseExpirationDateLocal" | Out-File $licenseFilePath -Force
-                        Write-Host "License exported to $licenseFilePath" -ForegroundColor Cyan
-                    }
-                }
-                # otherwise flag present, we export to csv.
-                else {
-                    $csvFilePath = "$ExportDir\LicenseCapacityReport.csv"
-                    $usersInfo | Select-Object Name, "UserType Description", "Licensed Users", "Existing Users", "Currently Logged On Users" | Export-Csv -Path $csvFilePath -NoTypeInformation -Force
-                    Write-Host "Results exported to $csvFilePath" -ForegroundColor Cyan
-                    # Write license info to a text file
-                    $licenseFilePath = "$ExportDir\LicenseExpirationDate.txt"
-                    "License Expiration Date: $licenseExpirationDateLocal" | Out-File $licenseFilePath -Force
-                    Write-Host "License exported to $licenseFilePath" -ForegroundColor Cyan
-                }
+            $licenseFilePath = "$ExportDir\LicenseExpirationDate.txt"
+            "License Expiration Date: $licenseExpirationDateLocal" | Out-File $licenseFilePath -Force
+            Write-Host "License exported to $licenseFilePath" -ForegroundColor Cyan
+        }
 
-                Write-Host "To get more detailed report rerun the script with '-ReportType DetailedReport' flag." -ForegroundColor Magenta
-            }
+        Write-Host "To get more detailed report rerun the script with '-ReportType DetailedReport' flag." -ForegroundColor Magenta
+    }
 }
 
+function Get-UserReportObject {
+    param(
+        [Parameter(Mandatory = $true)]
+        [psobject]$UserResponse,
 
+        [Parameter(Mandatory = $true)]
+        [string]$ReportedUserType,
+
+        [Parameter(Mandatory = $true)]
+        [int]$InactiveDays
+    )
+
+    $lastLoginDateString = "Never"
+    $inactive = $true
+
+    if ($UserResponse.PSObject.Properties.Name -contains 'lastSuccessfulLoginDate' -and
+        $null -ne $UserResponse.lastSuccessfulLoginDate -and
+        [string]$UserResponse.lastSuccessfulLoginDate -match '^\d+$' -and
+        [int64]$UserResponse.lastSuccessfulLoginDate -gt 0) {
+
+        $lastLoginDate = [DateTimeOffset]::FromUnixTimeSeconds([int64]$UserResponse.lastSuccessfulLoginDate).ToLocalTime()
+        $lastLoginDateString = $lastLoginDate.ToString()
+        $daysSinceLastLogin = (Get-Date) - $lastLoginDate.DateTime
+        $inactive = $daysSinceLastLogin.TotalDays -gt $InactiveDays
+    }
+
+    return [PSCustomObject]@{
+        UserName                           = $UserResponse.Username
+        UserType                           = $ReportedUserType
+        LastLoginDate                      = $lastLoginDateString
+        "Inactive for $($InactiveDays) Days" = $inactive
+    }
+}
+
+function Get-MissingUserTypeReportObject {
+    param(
+        [Parameter(Mandatory = $true)]
+        [psobject]$UserResponse,
+
+        [Parameter(Mandatory = $true)]
+        [psobject]$ListUserObject,
+
+        [Parameter(Mandatory = $true)]
+        [int]$InactiveDays
+    )
+
+    $lastLoginDateString = "Never"
+    $inactive = $true
+
+    if ($UserResponse.PSObject.Properties.Name -contains 'lastSuccessfulLoginDate' -and
+        $null -ne $UserResponse.lastSuccessfulLoginDate -and
+        [string]$UserResponse.lastSuccessfulLoginDate -match '^\d+$' -and
+        [int64]$UserResponse.lastSuccessfulLoginDate -gt 0) {
+
+        $lastLoginDate = [DateTimeOffset]::FromUnixTimeSeconds([int64]$UserResponse.lastSuccessfulLoginDate).ToLocalTime()
+        $lastLoginDateString = $lastLoginDate.ToString()
+        $daysSinceLastLogin = (Get-Date) - $lastLoginDate.DateTime
+        $inactive = $daysSinceLastLogin.TotalDays -gt $InactiveDays
+    }
+
+    return [PSCustomObject]@{
+        ID                                 = $UserResponse.id
+        UserName                           = $UserResponse.Username
+        Source                             = $UserResponse.source
+        UserType                           = $ListUserObject.userType
+        ComponentUser                      = $ListUserObject.componentUser
+        LastLoginDate                      = $lastLoginDateString
+        "Inactive for $($InactiveDays) Days" = $inactive
+        Finding                            = "Missing UserType (license may no longer support previous type)"
+    }
+}
 
 function Get-UserType {
     param (
-        [string[]]$UserType,
+        [string]$UserType,
         [string]$URLAPI
     )
 
@@ -334,176 +407,221 @@ function Get-UserType {
         try {
             Refresh-Token -PlatformURLs $platformURLs -creds $Credentials -ForceAuthType $ForceAuthType
 
-            # Initial API call to get user type information
             $response = Invoke-RestMethod -Uri $uri -Headers $logonheader -Method GET -UseBasicParsing
-            $success = $true  # Exit retry loop if initial call is successful
+            $success = $true
+
+            $responseUsers = @($response.Users)
+
+            # Keep only users whose actual returned userType matches the requested type
+            $responseFiltered = @(
+                $responseUsers | Where-Object {
+                    -not [string]::IsNullOrWhiteSpace($_.userType) -and $_.userType -eq $UserType
+                }
+            )
+
+            # Capture users returned by the API without a userType
+            $missingUserTypeUsers = @(
+                $responseUsers | Where-Object {
+                    [string]::IsNullOrWhiteSpace($_.userType)
+                }
+            )
 
             Write-Host ""
-            Write-Host "$UserType = $($response.Total)" -ForegroundColor Green
+            Write-Host "$UserType = $($responseFiltered.Count)" -ForegroundColor Green
 
-            if ($response.Total -ge 1) {
+            if ($responseFiltered.Count -ge 1) {
                 Write-Host "----------Start $UserType-----------------"
 
-                $userInformation = @()  # Array to store user information
+                $userInformation = @()
 
-                # Loop through each user, with token refresh and retry logic inside
-                foreach ($user in $response.Users.id) {
+                foreach ($user in $responseFiltered.id) {
                     $userSuccess = $false
                     $userRetryCount = 0
 
                     while (-not $userSuccess -and $userRetryCount -lt 3) {
                         try {
-                            # Refresh the token if needed before each user-specific call
                             Refresh-Token -PlatformURLs $platformURLs -creds $Credentials -ForceAuthType $ForceAuthType
                             Start-Sleep -Milliseconds 70
 
-                            # API call to retrieve individual user details
                             $UserResponse = Invoke-RestMethod -Uri "$URLAPI/Users/$user" -Headers $logonheader
-                            $lastLoginDate = [DateTimeOffset]::FromUnixTimeSeconds($UserResponse.lastSuccessfulLoginDate).ToLocalTime()
 
-                            # Calculate inactivity period
-                            $daysSinceLastLogin = (Get-Date) - $lastLoginDate.DateTime
-                            $inactive = $daysSinceLastLogin.TotalDays -gt $InactiveDays
-
-                            $userObject = [PSCustomObject]@{
-                                UserName       = $UserResponse.Username
-                                LastLoginDate  = $lastLoginDate.ToString()
-                                "Inactive for $($InactiveDays) Days" = $inactive
-                            }
-
-                            # Save user information for CSV export if needed
+                            $userObject = Get-UserReportObject -UserResponse $UserResponse -ReportedUserType ([string]$UserType) -InactiveDays $InactiveDays
                             $userInformation += $userObject
 
-                            # Print user info based on inactivity status
-                            if ($inactive) {
-                                Write-Host "UserName: $($UserResponse.Username) LastLoginDate: $($lastLoginDate.ToString())" -ForegroundColor Yellow
-                            } else {
-                                Write-Host "UserName: $($UserResponse.Username) LastLoginDate: $($lastLoginDate.ToString())" -ForegroundColor Gray
+                            if ($userObject."Inactive for $($InactiveDays) Days") {
+                                Write-Host "UserName: $($UserResponse.Username) LastLoginDate: $($userObject.LastLoginDate)" -ForegroundColor Yellow
+                            }
+                            else {
+                                Write-Host "UserName: $($UserResponse.Username) LastLoginDate: $($userObject.LastLoginDate)" -ForegroundColor Gray
                             }
 
-                            # If successful, set flag to exit inner retry loop
                             $userSuccess = $true
-
-                        } catch {
-                            # Handle 401 Unauthorized error for individual user call
+                        }
+                        catch {
                             if ($_.Exception.Response.StatusCode -eq 401) {
                                 Write-Host "401 Unauthorized error encountered for userID $($user). Refreshing token and retrying..." -ForegroundColor Yellow
                                 Refresh-Token -PlatformURLs $platformURLs -creds $Credentials -ForceAuthType $ForceAuthType
                                 $userRetryCount++
-                            } else {
-                                # if error "(400) Bad Request" means the userType didn't exist, that's ok, many licences are different, we can ignore this.
+                            }
+                            else {
                                 Write-Host "Error fetching details for userID $($user) $($_.Exception.Message) $($_.ErrorDetails.Message) $($_.Exception.Status)" -ForegroundColor Red
-                                $userSuccess = $true  # Exit loop to avoid endless retry on non-401 errors
+                                $userSuccess = $true
                             }
                         }
                     }
 
-                    # If max retries reached for user, log and continue to next user
                     if (-not $userSuccess) {
                         Write-Host "Max retries reached for user $user. Moving to the next user..." -ForegroundColor Red
                     }
                 }
 
                 Write-Host "----------End $UserType-----------------"
-                # Export results to CSV
+
                 if ($ExportToCSV.IsPresent) {
                     $csvFilePath = "$ExportDir\$UserType-UsersReport.csv"
                     $userInformation | Export-Csv -Path $csvFilePath -NoTypeInformation -Force
-                    Write-Host "Results exported to $csvFilePath" -ForegroundColor Cyan  
+                    Write-Host "Results exported to $csvFilePath" -ForegroundColor Cyan
                 }
             }
 
-        } catch {
-            # if error "(400) Bad Request" means the userType didn't exist, that's ok, many licences are different, we can ignore this.
+            # Report users with missing UserType only once, preferably during EPVUser processing
+            if ($UserType -eq "EPVUser" -and -not $script:MissingUserTypeHandled -and $missingUserTypeUsers.Count -gt 0) {
+                Write-Host ""
+                Write-Host "----------Users with Missing UserType-----------------" -ForegroundColor Yellow
+                Write-Host "Note: These users may have been created under a previous license that supported additional user types." -ForegroundColor DarkYellow
+
+                $missingUserTypeInformation = @()
+
+                foreach ($missingUser in $missingUserTypeUsers) {
+                    $missingUserSuccess = $false
+                    $missingRetryCount = 0
+
+                    while (-not $missingUserSuccess -and $missingRetryCount -lt 3) {
+                        try {
+                            Refresh-Token -PlatformURLs $platformURLs -creds $Credentials -ForceAuthType $ForceAuthType
+                            Start-Sleep -Milliseconds 70
+
+                            $MissingUserResponse = Invoke-RestMethod -Uri "$URLAPI/Users/$($missingUser.id)" -Headers $logonheader
+
+                            $missingUserObject = Get-MissingUserTypeReportObject -UserResponse $MissingUserResponse -ListUserObject $missingUser -InactiveDays $InactiveDays
+                            $missingUserTypeInformation += $missingUserObject
+
+                            Write-Host "UserName: $($missingUserObject.UserName) | ComponentUser: $($missingUserObject.ComponentUser) | LastLoginDate: $($missingUserObject.LastLoginDate)" -ForegroundColor Yellow
+
+                            $missingUserSuccess = $true
+                        }
+                        catch {
+                            if ($_.Exception.Response.StatusCode -eq 401) {
+                                Write-Host "401 Unauthorized error encountered for missing-userType userID $($missingUser.id). Refreshing token and retrying..." -ForegroundColor Yellow
+                                Refresh-Token -PlatformURLs $platformURLs -creds $Credentials -ForceAuthType $ForceAuthType
+                                $missingRetryCount++
+                            }
+                            else {
+                                Write-Host "Error fetching details for missing-userType userID $($missingUser.id) $($_.Exception.Message) $($_.ErrorDetails.Message) $($_.Exception.Status)" -ForegroundColor Red
+                                $missingUserSuccess = $true
+                            }
+                        }
+                    }
+
+                    if (-not $missingUserSuccess) {
+                        Write-Host "Max retries reached for missing-userType user $($missingUser.id). Moving to the next user..." -ForegroundColor Red
+                    }
+                }
+
+                Write-Host "Users with Missing UserType: $($missingUserTypeInformation.Count)" -ForegroundColor Yellow
+                Write-Host "------------------------------------------------------" -ForegroundColor Yellow
+
+                if ($ExportToCSV.IsPresent) {
+                    $missingUserTypeCsvFilePath = "$ExportDir\MissingUserType-Users.csv"
+                    $missingUserTypeInformation | Export-Csv -Path $missingUserTypeCsvFilePath -NoTypeInformation -Force
+                    Write-Host "Users with Missing UserType exported to $missingUserTypeCsvFilePath" -ForegroundColor Cyan
+                }
+
+                $script:MissingUserTypeHandled = $true
+            }
+        }
+        catch {
             if ($_.Exception.Message -like "*(400) Bad Request*") {
                 $response = [PSCustomObject]@{ Total = 0 }
-                $success = $true  # Exit outer retry loop
+                $success = $true
             }
-            # Handle 401 Unauthorized error for initial user type call
             elseif ($_.Exception.Response.StatusCode -eq 401) {
                 Write-Host "401 Unauthorized error encountered. Refreshing token and retrying..." -ForegroundColor Yellow
                 Refresh-Token -PlatformURLs $platformURLs -creds $Credentials -ForceAuthType $ForceAuthType
                 $retryCount++
-            } else {
-                # Log and ignore other errors, proceed with the next type if needed
+            }
+            else {
                 Write-Host "Error fetching user type details: $($_.Exception.Message) $($_.ErrorDetails.Message) $($_.Exception.Status)" -ForegroundColor Red
-                $success = $true  # Exit loop to avoid endless retry on non-401 errors
+                $success = $true
             }
         }
     }
 
-    # If max retries reached for user type, log an error
     if (-not $success) {
         Write-Host "Max retries reached for $UserType. Moving to the next user type..." -ForegroundColor Red
     }
 }
 
-
 # Main
 try {
-	write-Host "Script Version: $scriptVersion" -ForegroundColor Gray
+    Write-Host "Script Version: $scriptVersion" -ForegroundColor Gray
 
-
-    # Build PVWA Urls
+    # Build PVWA URLs
     $platformURLs = DetermineTenantTypeURLs -PortalURL $PortalURL
     $IdentityAPIURL = $platformURLs.IdentityURL
     $pvwaAPI = $platformURLs.PVWA_API_URLs.PVWAAPI
-    $VaultURL = $platformURLs.vaultURL    
+    $VaultURL = $platformURLs.vaultURL
     $global:AlreadyAnswered = $false
 
-    # if reportType flag was not called
-    if([string]::IsNullOrEmpty($ReportType)){
+    if ([string]::IsNullOrEmpty($ReportType)) {
         $SelectOption = Get-Choice -Title "Choose Report Type" -Options "License Capacity Report","Detailed User Report" -DefaultChoice 1
-        if($SelectOption -like "*Detailed*"){
+        if ($SelectOption -like "*Detailed*") {
             $script:ReportType = "DetailedReport"
-        }Else{
+        }
+        else {
             $script:ReportType = "CapacityReport"
         }
     }
 
-
-    If($ReportType -eq "DetailedReport"){
-        # Login
+    if ($ReportType -eq "DetailedReport") {
         Refresh-Token -PlatformURLs $platformURLs -creds $Credentials -ForceAuthType $ForceAuthType
-       
+
         Write-Host ""
         Write-Host "Privilege Cloud consumed users report for tenant $PortalURL"
         Write-Host "-----------------------------------------------------------------------"
-
         Write-Host "Yellow Users = Inactive for more than $($InactiveDays) days" -ForegroundColor Black -BackgroundColor Yellow
+
         foreach ($userType in $GetSpecificuserTypes) {
             Get-UserType -UserType $userType -URLAPI $pvwaAPI
         }
     }
-    Else
-    {
-        # Login
+    else {
         $ForceAuthType = "cyberark"
         Refresh-Token -PlatformURLs $platformURLs -creds $Credentials -ForceAuthType $ForceAuthType
 
-        
         Write-Host "Privilege Cloud Capacity report for tenant $PortalURL"
         Write-Host "-----------------------------------------------------------------------"
-        
+
         Get-LicenseCapacityReport -vaultIp $VaultURL -GetSpecificuserTypes $GetSpecificuserTypes
     }
-
-} catch {
+}
+catch {
     Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host "Error Details: $($_.ErrorDetails.Message)" -ForegroundColor Red
     Write-Host "Exiting..."
 }
-Finally{
-        # logoff
-        $Credentials = $null
-        Try{Invoke-RestMethod -Uri $($platformURLs.PVWA_API_URLs.Logoff) -Method Post -Headers $logonHeader | Out-Null}Catch{}
+finally {
+    $Credentials = $null
+    try {
+        Invoke-RestMethod -Uri $($platformURLs.PVWA_API_URLs.Logoff) -Method Post -Headers $logonHeader | Out-Null
+    }
+    catch {}
 }
-#### Script End ####
 # SIG # Begin signature block
-# MIIpEwYJKoZIhvcNAQcCoIIpBDCCKQACAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIpLQYJKoZIhvcNAQcCoIIpHjCCKRoCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAVFUvkb3qS7GSK
-# bWcxAsSLUtlBCwmhgYg6oVPuCwl3gaCCDpUwggboMIIE0KADAgECAhB3vQ4Ft1kL
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDpVci6IurbieNe
+# PXszb9SIXkOUf25Pobmv8YobBj/hQKCCDq8wggboMIIE0KADAgECAhB3vQ4Ft1kL
 # th1HYVMeP3XtMA0GCSqGSIb3DQEBCwUAMFMxCzAJBgNVBAYTAkJFMRkwFwYDVQQK
 # ExBHbG9iYWxTaWduIG52LXNhMSkwJwYDVQQDEyBHbG9iYWxTaWduIENvZGUgU2ln
 # bmluZyBSb290IFI0NTAeFw0yMDA3MjgwMDAwMDBaFw0zMDA3MjgwMDAwMDBaMFwx
@@ -540,184 +658,184 @@ Finally{
 # A9jYIivzJxZPOOhRQAyuku++PX33gMZMNleElaeEFUgwDlInCI2Oor0ixxnJpsoO
 # qHo222q6YV8RJJWk4o5o7hmpSZle0LQ0vdb5QMcQlzFSOTUpEYck08T7qWPLd0jV
 # +mL8JOAEek7Q5G7ezp44UCb0IXFl1wkl1MkHAHq4x/N36MXU4lXQ0x72f1LiSY25
-# EXIMiEQmM2YBRN/kMw4h3mKJSAfa9TCCB6UwggWNoAMCAQICDAJZP4AHVQPEmDE5
-# fjANBgkqhkiG9w0BAQsFADBcMQswCQYDVQQGEwJCRTEZMBcGA1UEChMQR2xvYmFs
+# EXIMiEQmM2YBRN/kMw4h3mKJSAfa9TCCB78wggWnoAMCAQICDFvWkQMw/ZfAZpUM
+# wDANBgkqhkiG9w0BAQsFADBcMQswCQYDVQQGEwJCRTEZMBcGA1UEChMQR2xvYmFs
 # U2lnbiBudi1zYTEyMDAGA1UEAxMpR2xvYmFsU2lnbiBHQ0MgUjQ1IEVWIENvZGVT
-# aWduaW5nIENBIDIwMjAwHhcNMjQwMzA0MTM1NzE4WhcNMjYwMzA1MTM1NzE4WjCB
-# 6zEdMBsGA1UEDwwUUHJpdmF0ZSBPcmdhbml6YXRpb24xEjAQBgNVBAUTCTUxMjI5
-# MTY0MjETMBEGCysGAQQBgjc8AgEDEwJJTDELMAkGA1UEBhMCSUwxGTAXBgNVBAgT
-# EENlbnRyYWwgRGlzdHJpY3QxFDASBgNVBAcTC1BldGFoIFRpa3ZhMR8wHQYDVQQK
-# ExZDeWJlckFyayBTb2Z0d2FyZSBMdGQuMR8wHQYDVQQDExZDeWJlckFyayBTb2Z0
-# d2FyZSBMdGQuMSEwHwYJKoZIhvcNAQkBFhJhZG1pbkBjeWJlcmFyay5jb20wggIi
-# MA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQCW/EphpbQKOtU69jouawb8wLcd
-# 1OFl4mjU/IwWs/F50xD/XtpkocmEjb5eQmzWDLjFjyaQc4+9lKZVmh5BJiH5O/4K
-# Zh07tYcD/zWw1+ASFu9M/46znESl0Wu9T743zWm/8MNI21Z7GiXocpk3ca81IOsp
-# PNVU/qyMMgU67gK2l48ywRVLposh2oQcU2oGofzk3GvfQ1Ej4/HfUaT0U45V+uMj
-# +XyNo6QZcfCYQiv9TLqwhVzD/PDvo2IMDk153Vt7y4/PKi4eimip0a/sWoNQV8aD
-# +iOF6qgBKdQ34l7nPWeAic1EnkOiBMPlukrmBxOo6qX3OOpoxByG8iQKCt2ZsJE1
-# Jfg6r/p+idbbFnRMd4jGxG4byA3cVxBWupE+qcZabqtcWcIjmWIFksvRqFCHZFZj
-# 9KLy46c1I5jG6G99jr8jOJYxupmLBvWo4VwAxAm10rAn2473+axyExaKtqR5DP1H
-# 8kjmUoEtto2v/l2XK0SpxIfNYEYvbp0uRw5d6SmWEyp4q5kvFxRsL7R3rJcgxtll
-# lHiFBfo9M5s/aNqwbKyvf5c3QjLI9xADuDdaYIYc5HDolgnDdyjzpefSDEljmAmB
-# BqRYwDe5/dhCDgn8yoZ0gOWbAxyGHj+BA35G6dge2sHsD3WHV4xNXtF4A2v6n8Y6
-# dD0qufDn1Q8C/zZzuQIDAQABo4IB1TCCAdEwDgYDVR0PAQH/BAQDAgeAMIGfBggr
-# BgEFBQcBAQSBkjCBjzBMBggrBgEFBQcwAoZAaHR0cDovL3NlY3VyZS5nbG9iYWxz
-# aWduLmNvbS9jYWNlcnQvZ3NnY2NyNDVldmNvZGVzaWduY2EyMDIwLmNydDA/Bggr
-# BgEFBQcwAYYzaHR0cDovL29jc3AuZ2xvYmFsc2lnbi5jb20vZ3NnY2NyNDVldmNv
-# ZGVzaWduY2EyMDIwMFUGA1UdIAROMEwwQQYJKwYBBAGgMgECMDQwMgYIKwYBBQUH
-# AgEWJmh0dHBzOi8vd3d3Lmdsb2JhbHNpZ24uY29tL3JlcG9zaXRvcnkvMAcGBWeB
-# DAEDMAkGA1UdEwQCMAAwRwYDVR0fBEAwPjA8oDqgOIY2aHR0cDovL2NybC5nbG9i
-# YWxzaWduLmNvbS9nc2djY3I0NWV2Y29kZXNpZ25jYTIwMjAuY3JsMB0GA1UdEQQW
-# MBSBEmFkbWluQGN5YmVyYXJrLmNvbTATBgNVHSUEDDAKBggrBgEFBQcDAzAfBgNV
-# HSMEGDAWgBQlndD8WQmGY8Xs87ETO1ccA5I2ETAdBgNVHQ4EFgQUvfk3K3nY9zOK
-# r24uYKcj/KTt+p8wDQYJKoZIhvcNAQELBQADggIBAB7REam0h5j/shCjeh87xdmt
-# AvLf+bBp2STB6GVNs6nZixmLw4qjCWkFdeEBM5SG9HEpKQxCrmVAk9waH14pb7O7
-# xrNeBcdsNMDZ3b3sjae63LodNC4kS+qPWGlIBG9giV3dbZjnTCW0zVI0WXWX6o5s
-# vOs35FeLIAak8t8NsA3fJK0ngsBjOfO+2aJikZU4BaDy8Oj04TTAvLeLe2wtuzt/
-# W+dddwIVNys7VFs4dppNCtrzPK0pYYWIq17KHPtQ0yPp5EtxWQqBgEnDjdu1mDss
-# 0I93shcUYmst3AqGVliQRJZHnE6Hk665IiN7S6QJ+UVoyxprVGC6+k21pCPiMTTr
-# BtwvfEP00JB/CGG3/Q+yIoetCMv1jkg6Cso7KOAGQkfeVAucRgq61AfDjp7f8LwO
-# dqLJhQvL6pJ0fLiGSlh6y9Rr0kG0DRHKmsLUYofs67oRLUT9T/RqFwYSTzU4eKxU
-# TJurkigpkCbn55bYw+C5T0+gX1QI16K97E51wEnJ9jp6u+YenUy/OgGDGnUWLiMn
-# 4M6L60ZOgUx8Bndk5UxPPgdYwn6R6iPaJhYe0TAB2mTD9qPPD4+NBzBMDHC25tvP
-# +Si4LmDAxO1H35ifRREyPZ1OD08iWQDsjcHqtS4vntaRa9SNtwNE/4KJtBE1C+vC
-# c3epnQA75eTfm9t3CdYEMYIZ1DCCGdACAQEwbDBcMQswCQYDVQQGEwJCRTEZMBcG
-# A1UEChMQR2xvYmFsU2lnbiBudi1zYTEyMDAGA1UEAxMpR2xvYmFsU2lnbiBHQ0Mg
-# UjQ1IEVWIENvZGVTaWduaW5nIENBIDIwMjACDAJZP4AHVQPEmDE5fjANBglghkgB
-# ZQMEAgEFAKB8MBAGCisGAQQBgjcCAQwxAjAAMBkGCSqGSIb3DQEJAzEMBgorBgEE
-# AYI3AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJ
-# BDEiBCDbkYGXHA3NIQVnAwyNkzELHDZCBmdPtXkASPYFo3loHjANBgkqhkiG9w0B
-# AQEFAASCAgADanGgiBlG4Sh8rIUZhddb+s69S2eKeS2GQ0sk82J74MHcXrJET0BD
-# g6f16HtXuFxBvB1Fdc6q1XaRQEYN0lipFBqyv0IL8NXNncm9sWcTMB0Pr905JbtW
-# SrCr9c0w7sSud4vkCv5VljFxl2ItM9v/6hKOsjcn+agQvzLWExu7ifVQIAUe6a84
-# WZj2IvmU/C7s6T5dOWOh3bQqW6SK8h+9Zu9mAipNhrRH635zq9WNrqlyjx+gX8Vp
-# aPM2Q4W8rPa7/EQAPAGZJdMY64FbMaREgcxp83cbBJgvrcqT2413335ZNvPWBNaB
-# RueHklS8gUrqiH0VnBNFJZW0HVnesvZkxianwGSpEwqPvZX2SIOI9ZfPyRGo83XX
-# zHmO8EPqeqqVt/sCqWiAmzgAQmbqjfWg7TiZ2IFYGJZR8KfRZtRsdqLrrthAI4Wn
-# t6/ENdz14vOJE7RnyN023USwhgRY6iQbZOFU3HodRBpGnO99RzZoXttHNvvd/O0k
-# OC3OgUGzCZt2oadfCzYISqnDx5PHfPP/lHADPVbhRJQpIDXeJyN09pdR+65FGZLE
-# K8yuK7wVB/UKZRzVTQMeoOL8VPAaClwPYeax19Sqc9T853q5BnCeOqDNNUgmiNPW
-# ptjSk6Vmut9wYrbAdukmGqLfbYtW7NNYXCXUqYxYOvDtvXw7MWXL36GCFrswgha3
-# BgorBgEEAYI3AwMBMYIWpzCCFqMGCSqGSIb3DQEHAqCCFpQwghaQAgEDMQ0wCwYJ
-# YIZIAWUDBAIBMIHfBgsqhkiG9w0BCRABBKCBzwSBzDCByQIBAQYLKwYBBAGgMgID
-# AQIwMTANBglghkgBZQMEAgEFAAQgXUIZgf4p0va3keFdUDwrQpYKhYjugX0OhPCJ
-# UXTGohcCFHFHXxpqnAZitoez5mvjpq/NlKQBGA8yMDI1MDUxOTEzMzc1MlowAwIB
-# AaBYpFYwVDELMAkGA1UEBhMCQkUxGTAXBgNVBAoMEEdsb2JhbFNpZ24gbnYtc2Ex
-# KjAoBgNVBAMMIUdsb2JhbHNpZ24gVFNBIGZvciBDb2RlU2lnbjEgLSBSNqCCEksw
-# ggZjMIIES6ADAgECAhABAAsgBbOUB2LbPjZ5lJupMA0GCSqGSIb3DQEBDAUAMFsx
-# CzAJBgNVBAYTAkJFMRkwFwYDVQQKExBHbG9iYWxTaWduIG52LXNhMTEwLwYDVQQD
-# EyhHbG9iYWxTaWduIFRpbWVzdGFtcGluZyBDQSAtIFNIQTM4NCAtIEc0MB4XDTI1
-# MDQxMTE0NDczOVoXDTM0MTIxMDAwMDAwMFowVDELMAkGA1UEBhMCQkUxGTAXBgNV
-# BAoMEEdsb2JhbFNpZ24gbnYtc2ExKjAoBgNVBAMMIUdsb2JhbHNpZ24gVFNBIGZv
-# ciBDb2RlU2lnbjEgLSBSNjCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGB
-# AKJbxKpNSeUjeD7ghevmqgo+1fKsqKdEYfeKy5mN+wp/Hq/NEpHys3SRyZN06mvU
-# GOFMFeoXnV30m+YJNF8nctzDRI9ahPmaJjxHIwu7kbRnXwfz7Z4nlic47T1VJZhD
-# 61DLKBVO8KCUnEVdVuv+nn4tgckh17IWd9FdRA2dpSkNAyt6t2yOLCRP+Z/3UMvI
-# i+IY02kvb9GEMuUSWPqNTVocT/x7Dbpuuzq+KxQ7BiBPOYYOa+INwlxboqlr5TZj
-# 2wgVoHcafzwqmNC4ntOA7imw8EXep65uQB+aCESchVIy7xuBztC9VF2DLieidScz
-# uN/EQNJiUb1NmcGyOsohR2ktMd0oBWpL4RCy5+LZsJ4GD4/hQ19y2lh554vzBiV0
-# cZzdKUHWCahGISlJazB/ftipZ3XM//cl2BhMsE7fPHd8vk1Bb2ZQANATDmDDK2BU
-# BKbZUYNg2K8ebFrV9arws5OrBAS0VTxGxNIvidNSC5Qc0aXCbrGVEMhitkVUjhX1
-# zwIDAQABo4IBqDCCAaQwDgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsG
-# AQUFBwMIMB0GA1UdDgQWBBSAQ0z8um0dE9J1EogJd2/bxk+VVDBWBgNVHSAETzBN
-# MAgGBmeBDAEEAjBBBgkrBgEEAaAyAR4wNDAyBggrBgEFBQcCARYmaHR0cHM6Ly93
-# d3cuZ2xvYmFsc2lnbi5jb20vcmVwb3NpdG9yeS8wDAYDVR0TAQH/BAIwADCBkAYI
-# KwYBBQUHAQEEgYMwgYAwOQYIKwYBBQUHMAGGLWh0dHA6Ly9vY3NwLmdsb2JhbHNp
-# Z24uY29tL2NhL2dzdHNhY2FzaGEzODRnNDBDBggrBgEFBQcwAoY3aHR0cDovL3Nl
-# Y3VyZS5nbG9iYWxzaWduLmNvbS9jYWNlcnQvZ3N0c2FjYXNoYTM4NGc0LmNydDAf
-# BgNVHSMEGDAWgBTqFsZp5+PLV0U5M6TwQL7Qw71lljBBBgNVHR8EOjA4MDagNKAy
-# hjBodHRwOi8vY3JsLmdsb2JhbHNpZ24uY29tL2NhL2dzdHNhY2FzaGEzODRnNC5j
-# cmwwDQYJKoZIhvcNAQEMBQADggIBALemx0qZdnT9IGInvYl8Nwc+V88LL5omIrBI
-# 26MkWYp/o6h9uiBau30DCKzeVXV/ChpeaRHttW/LJD31HLYq6KOkEuaFhEpeJM2a
-# MNoif6iZ++k5Ly/r9n+Jh6JRiwcMg5u+H16+vFut8bomEqZ23+zWD8gWhyO8yfxK
-# 0k+GwNNEwvn7T7bUvhvzITVGioN+MmifGegBDZz3QgfFSK7f7KnekdZPPTo8dYy9
-# +kARD1K9nbSCJUtyou+AlNeWE7xvl8bfXMBPtBsf6kUL/GGxflHLHYGFOIzUWQdJ
-# E1dwbHd5ciFprfA0+EUI/S0NSCzqahvws8HfavRiS+o0iXkqtQAuGaHFTLqnGHfw
-# /SaSDC/QUP8JOZYCZIFxHNYEYD7A7FPc89+icpjdfmIb8dFa+u469EH6pN1dM+v8
-# VZhACSmn03iHw/YUHIY4hpMsNxCjYsh8jN+63SvwbE0sdKwdzB3ahPf3R0F+TVDk
-# AllL4ZFstdLu9csxilp2wFkOjTbqvX7XMGBU5nMqOWGxcM35MkvmO/PjvbraoIul
-# aBNjc1SW7nKhi2bSRScxiQ+8Xv66lC8GB3kNxz0pzQmoG+o6gXhUp108dBm7mLpN
-# 4wOdXUDbbKIFQBlwqh7IetkFQJf4GnU33EWjKSFgHNwj7qd8dfXQwKbKZkcjlc1w
-# VLbIglrCMIIGWTCCBEGgAwIBAgINAewckkDe/S5AXXxHdDANBgkqhkiG9w0BAQwF
-# ADBMMSAwHgYDVQQLExdHbG9iYWxTaWduIFJvb3QgQ0EgLSBSNjETMBEGA1UEChMK
-# R2xvYmFsU2lnbjETMBEGA1UEAxMKR2xvYmFsU2lnbjAeFw0xODA2MjAwMDAwMDBa
-# Fw0zNDEyMTAwMDAwMDBaMFsxCzAJBgNVBAYTAkJFMRkwFwYDVQQKExBHbG9iYWxT
-# aWduIG52LXNhMTEwLwYDVQQDEyhHbG9iYWxTaWduIFRpbWVzdGFtcGluZyBDQSAt
-# IFNIQTM4NCAtIEc0MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA8ALi
-# MCP64BvhmnSzr3WDX6lHUsdhOmN8OSN5bXT8MeR0EhmW+s4nYluuB4on7lejxDXt
-# szTHrMMM64BmbdEoSsEsu7lw8nKujPeZWl12rr9EqHxBJI6PusVP/zZBq6ct/XhO
-# Q4j+kxkX2e4xz7yKO25qxIjw7pf23PMYoEuZHA6HpybhiMmg5ZninvScTD9dW+y2
-# 79Jlz0ULVD2xVFMHi5luuFSZiqgxkjvyen38DljfgWrhsGweZYIq1CHHlP5Cljvx
-# C7F/f0aYDoc9emXr0VapLr37WD21hfpTmU1bdO1yS6INgjcZDNCr6lrB7w/Vmbk/
-# 9E818ZwP0zcTUtklNO2W7/hn6gi+j0l6/5Cx1PcpFdf5DV3Wh0MedMRwKLSAe70q
-# m7uE4Q6sbw25tfZtVv6KHQk+JA5nJsf8sg2glLCylMx75mf+pliy1NhBEsFV/W6R
-# xbuxTAhLntRCBm8bGNU26mSuzv31BebiZtAOBSGssREGIxnk+wU0ROoIrp1JZxGL
-# guWtWoanZv0zAwHemSX5cW7pnF0CTGA8zwKPAf1y7pLxpxLeQhJN7Kkm5XcCrA5X
-# DAnRYZ4miPzIsk3bZPBFn7rBP1Sj2HYClWxqjcoiXPYMBOMp+kuwHNM3dITZHWar
-# NHOPHn18XpbWPRmwl+qMUJFtr1eGfhA3HWsaFN8CAwEAAaOCASkwggElMA4GA1Ud
-# DwEB/wQEAwIBhjASBgNVHRMBAf8ECDAGAQH/AgEAMB0GA1UdDgQWBBTqFsZp5+PL
-# V0U5M6TwQL7Qw71lljAfBgNVHSMEGDAWgBSubAWjkxPioufi1xzWx/B/yGdToDA+
-# BggrBgEFBQcBAQQyMDAwLgYIKwYBBQUHMAGGImh0dHA6Ly9vY3NwMi5nbG9iYWxz
-# aWduLmNvbS9yb290cjYwNgYDVR0fBC8wLTAroCmgJ4YlaHR0cDovL2NybC5nbG9i
-# YWxzaWduLmNvbS9yb290LXI2LmNybDBHBgNVHSAEQDA+MDwGBFUdIAAwNDAyBggr
-# BgEFBQcCARYmaHR0cHM6Ly93d3cuZ2xvYmFsc2lnbi5jb20vcmVwb3NpdG9yeS8w
-# DQYJKoZIhvcNAQEMBQADggIBAH/iiNlXZytCX4GnCQu6xLsoGFbWTL/bGwdwxvsL
-# Ca0AOmAzHznGFmsZQEklCB7km/fWpA2PHpbyhqIX3kG/T+G8q83uwCOMxoX+SxUk
-# +RhE7B/CpKzQss/swlZlHb1/9t6CyLefYdO1RkiYlwJnehaVSttixtCzAsw0SEVV
-# 3ezpSp9eFO1yEHF2cNIPlvPqN1eUkRiv3I2ZOBlYwqmhfqJuFSbqtPl/KufnSGRp
-# L9KaoXL29yRLdFp9coY1swJXH4uc/LusTN763lNMg/0SsbZJVU91naxvSsguarnK
-# iMMSME6yCHOfXqHWmc7pfUuWLMwWaxjN5Fk3hgks4kXWss1ugnWl2o0et1sviC49
-# ffHykTAFnM57fKDFrK9RBvARxx0wxVFWYOh8lT0i49UKJFMnl4D6SIknLHniPOWb
-# HuOqhIKJPsBK9SH+YhDtHTD89szqSCd8i3VCf2vL86VrlR8EWDQKie2CUOTRe6jJ
-# 5r5IqitV2Y23JSAOG1Gg1GOqg+pscmFKyfpDxMZXxZ22PLCLsLkcMe+97xTYFEBs
-# IB3CLegLxo1tjLZx7VIh/j72n585Gq6s0i96ILH0rKod4i0UnfqWah3GPMrz2Ry/
-# U02kR1l8lcRDQfkl4iwQfoH5DZSnffK1CfXYYHJAUJUg1ENEvvqglecgWbZ4xqRq
-# qiKbMIIFgzCCA2ugAwIBAgIORea7A4Mzw4VlSOb/RVEwDQYJKoZIhvcNAQEMBQAw
-# TDEgMB4GA1UECxMXR2xvYmFsU2lnbiBSb290IENBIC0gUjYxEzARBgNVBAoTCkds
-# b2JhbFNpZ24xEzARBgNVBAMTCkdsb2JhbFNpZ24wHhcNMTQxMjEwMDAwMDAwWhcN
-# MzQxMjEwMDAwMDAwWjBMMSAwHgYDVQQLExdHbG9iYWxTaWduIFJvb3QgQ0EgLSBS
-# NjETMBEGA1UEChMKR2xvYmFsU2lnbjETMBEGA1UEAxMKR2xvYmFsU2lnbjCCAiIw
-# DQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAJUH6HPKZvnsFMp7PPcNCPG0RQss
-# grRIxutbPK6DuEGSMxSkb3/pKszGsIhrxbaJ0cay/xTOURQh7ErdG1rG1ofuTToV
-# Bu1kZguSgMpE3nOUTvOniX9PeGMIyBJQbUJmL025eShNUhqKGoC3GYEOfsSKvGRM
-# IRxDaNc9PIrFsmbVkJq3MQbFvuJtMgamHvm566qjuL++gmNQ0PAYid/kD3n16qIf
-# KtJwLnvnvJO7bVPiSHyMEAc4/2ayd2F+4OqMPKq0pPbzlUoSB239jLKJz9CgYXfI
-# WHSw1CM69106yqLbnQneXUQtkPGBzVeS+n68UARjNN9rkxi+azayOeSsJDa38O+2
-# HBNXk7besvjihbdzorg1qkXy4J02oW9UivFyVm4uiMVRQkQVlO6jxTiWm05OWgtH
-# 8wY2SXcwvHE35absIQh1/OZhFj931dmRl4QKbNQCTXTAFO39OfuD8l4UoQSwC+n+
-# 7o/hbguyCLNhZglqsQY6ZZZZwPA1/cnaKI0aEYdwgQqomnUdnjqGBQCe24DWJfnc
-# BZ4nWUx2OVvq+aWh2IMP0f/fMBH5hc8zSPXKbWQULHpYT9NLCEnFlWQaYw55PfWz
-# jMpYrZxCRXluDocZXFSxZba/jJvcE+kNb7gu3GduyYsRtYQUigAZcIN5kZeR1Bon
-# vzceMgfYFGM8KEyvAgMBAAGjYzBhMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8E
-# BTADAQH/MB0GA1UdDgQWBBSubAWjkxPioufi1xzWx/B/yGdToDAfBgNVHSMEGDAW
-# gBSubAWjkxPioufi1xzWx/B/yGdToDANBgkqhkiG9w0BAQwFAAOCAgEAgyXt6NH9
-# lVLNnsAEoJFp5lzQhN7craJP6Ed41mWYqVuoPId8AorRbrcWc+ZfwFSY1XS+wc3i
-# EZGtIxg93eFyRJa0lV7Ae46ZeBZDE1ZXs6KzO7V33EByrKPrmzU+sQghoefEQzd5
-# Mr6155wsTLxDKZmOMNOsIeDjHfrYBzN2VAAiKrlNIC5waNrlU/yDXNOd8v9EDERm
-# 8tLjvUYAGm0CuiVdjaExUd1URhxN25mW7xocBFymFe944Hn+Xds+qkxV/ZoVqW/h
-# pvvfcDDpw+5CRu3CkwWJ+n1jez/QcYF8AOiYrg54NMMl+68KnyBr3TsTjxKM4kEa
-# SHpzoHdpx7Zcf4LIHv5YGygrqGytXm3ABdJ7t+uA/iU3/gKbaKxCXcPu9czc8FB1
-# 0jZpnOZ7BN9uBmm23goJSFmH63sUYHpkqmlD75HHTOwY3WzvUy2MmeFe8nI+z1TI
-# vWfspA9MRf/TuTAjB0yPEL+GltmZWrSZVxykzLsViVO6LAUP5MSeGbEYNNVMnbrt
-# 9x+vJJUEeKgDu+6B5dpffItKoZB0JaezPkvILFa9x8jvOOJckvB595yEunQtYQEg
-# fn7R8k8HWV+LLUNS60YMlOH1Zkd5d9VUWx+tJDfLRVpOoERIyNiwmcUVhAn21klJ
-# wGW45hpxbqCo8YLoRT5s1gLXCmeDBVrJpBAxggNJMIIDRQIBATBvMFsxCzAJBgNV
-# BAYTAkJFMRkwFwYDVQQKExBHbG9iYWxTaWduIG52LXNhMTEwLwYDVQQDEyhHbG9i
-# YWxTaWduIFRpbWVzdGFtcGluZyBDQSAtIFNIQTM4NCAtIEc0AhABAAsgBbOUB2Lb
-# PjZ5lJupMAsGCWCGSAFlAwQCAaCCAS0wGgYJKoZIhvcNAQkDMQ0GCyqGSIb3DQEJ
-# EAEEMCsGCSqGSIb3DQEJNDEeMBwwCwYJYIZIAWUDBAIBoQ0GCSqGSIb3DQEBCwUA
-# MC8GCSqGSIb3DQEJBDEiBCCST0nIBXK4y1zHrUbZMW93+V6IBe1ZHKYSqy4F/xTw
-# NjCBsAYLKoZIhvcNAQkQAi8xgaAwgZ0wgZowgZcEIHJe8n9I4W5puWPYQmiMW8oH
-# qIxpFwZCyP9aK3evYFz9MHMwX6RdMFsxCzAJBgNVBAYTAkJFMRkwFwYDVQQKExBH
-# bG9iYWxTaWduIG52LXNhMTEwLwYDVQQDEyhHbG9iYWxTaWduIFRpbWVzdGFtcGlu
-# ZyBDQSAtIFNIQTM4NCAtIEc0AhABAAsgBbOUB2LbPjZ5lJupMA0GCSqGSIb3DQEB
-# CwUABIIBgGWrOzXhNp6tbOIsZnpeGh12uXK+bJ62hQu64XKcZEBPiAybGAVfNvCU
-# 18ccaR9JdYYvuupwGkGCiJePS0kJ129gLjsL4cwGkPZ/DzcVbeY5vR8HCiB5RTP0
-# mDSMT2OYUE7cCYqGkZlelMUpf2gORIwbDEd1WdVld86pNFWvknHp31VF66QvsR3+
-# YWk0tJIuVfCuoYBFbWFALeokZ7+6pbwLjpMhHG6nO9Fvw5iDzanM3wagGLDDFu8N
-# BdHtIpX7NmgVjB2rmQ+pVUZnY052HZy1V8xykyxkPu+gdw381UsMJ2KdPrko/+KL
-# K9X0W3bLIO2S47cWBSdFsb/yi2/hdtki7y/9sQ9aZz69z9NgdS8HSylqotmHDJyh
-# n5hBGbcflExJUuH8yguU6UYduGaqiBdtAKlf5S/b9rLrvRjoCW+9lrDpYgcBkXzB
-# THIGxjJFNfMgvxL5I09vd6j5Wsiz95bCwjk4Spql6JNunAbtFxwjM+6axKsOBU2v
-# Gt4a83QMmg==
+# aWduaW5nIENBIDIwMjAwHhcNMjYwMzAyMjE1MjMzWhcNMjcwMjI3MTM0MDU2WjCC
+# AQQxHTAbBgNVBA8MFFByaXZhdGUgT3JnYW5pemF0aW9uMRIwEAYDVQQFEwk1MTIy
+# OTE2NDIxEzARBgsrBgEEAYI3PAIBAxMCSUwxCzAJBgNVBAYTAklMMRkwFwYDVQQI
+# ExBDZW50cmFsIERpc3RyaWN0MRQwEgYDVQQHEwtQZXRhaCBUaWt2YTEXMBUGA1UE
+# CRMOOSBIYXBzYWdvdCBTdC4xHzAdBgNVBAoTFkN5YmVyQXJrIFNvZnR3YXJlIEx0
+# ZC4xHzAdBgNVBAMTFkN5YmVyQXJrIFNvZnR3YXJlIEx0ZC4xITAfBgkqhkiG9w0B
+# CQEWEmFkbWluQGN5YmVyYXJrLmNvbTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCC
+# AgoCggIBAKtAr5PeV7TdJZDWUNp8j60tepBmgC2+9Dw8tUh+RsLhqaSNi0dUc7i9
+# yznveSdnfE4l2U8ZXyEILjQsSJw3SaPaXMSOzR4wVnuTc1nTzKBOS3oa6Yil7rlu
+# gNXVj8dmEEehcPuAkF4ciqt6YChi5a6DD/r8GYuHv+/75XDZCD1nTPesDLIN+RAU
+# aqHWLF0XRDXwF/JgB6W+lzIuYeiXdM/jPxZqvg1d7WKZQCy0maucWE/n4N4/8nPT
+# qLm3y8jhUdP6YGUlyJLbC4fxbVW1KrhDMY1DOOtItuBiOeBVAvVctbw/kAvEc32Y
+# Iz3qIWTmcR0VzVVV6IlNWOrMqJZEvtHlqRVkekLJXB5pVw6b3PuelU92cb+VtUnB
+# hewMxSkPj8094wN7urFk7wXxVtNVTYtkmT5ThcphO5Sha1bCfTgymePAfUJW2p2o
+# FdNBDeMoSmVlTDDlffRpyMzFZpHpc6v0HzeLmkEcZk+HRf5dgeRMQZWt/Mgsizwe
+# w0RuaCeQlphX7RgBRkC9rT57RCcBMtW3blk4Vz6qncCKCLBCJK1CIrC2frGX7vqt
+# In+0zR1K0ec8tTH5im5QEE72MuMV+/4KbP+ISojaQ8JFZvqESxyAUbjpQcE2pfzv
+# fwKiSXTyOCv9buuHDViUhoSc9oEKA3iuhc8Yz21F4CO0MTj014+FAgMBAAGjggHV
+# MIIB0TAOBgNVHQ8BAf8EBAMCB4AwgZ8GCCsGAQUFBwEBBIGSMIGPMEwGCCsGAQUF
+# BzAChkBodHRwOi8vc2VjdXJlLmdsb2JhbHNpZ24uY29tL2NhY2VydC9nc2djY3I0
+# NWV2Y29kZXNpZ25jYTIwMjAuY3J0MD8GCCsGAQUFBzABhjNodHRwOi8vb2NzcC5n
+# bG9iYWxzaWduLmNvbS9nc2djY3I0NWV2Y29kZXNpZ25jYTIwMjAwVQYDVR0gBE4w
+# TDBBBgkrBgEEAaAyAQIwNDAyBggrBgEFBQcCARYmaHR0cHM6Ly93d3cuZ2xvYmFs
+# c2lnbi5jb20vcmVwb3NpdG9yeS8wBwYFZ4EMAQMwCQYDVR0TBAIwADBHBgNVHR8E
+# QDA+MDygOqA4hjZodHRwOi8vY3JsLmdsb2JhbHNpZ24uY29tL2dzZ2NjcjQ1ZXZj
+# b2Rlc2lnbmNhMjAyMC5jcmwwHQYDVR0RBBYwFIESYWRtaW5AY3liZXJhcmsuY29t
+# MBMGA1UdJQQMMAoGCCsGAQUFBwMDMB8GA1UdIwQYMBaAFCWd0PxZCYZjxezzsRM7
+# VxwDkjYRMB0GA1UdDgQWBBR/nObXnnoINvefWdWmW4iZSqmPAjANBgkqhkiG9w0B
+# AQsFAAOCAgEAvpUZ9sMYv3kb7+v5CzJoUgOAtOF21kKgzqrgRmwH/xyuXkhs+tY9
+# LCE3ldhZmAJIfgBKZuKUQL5eFmLHltBevBKfgmfaT6uoG0sJ3QyNu46m2hMr/gvm
+# Kms2zfFGOZxG8wHeZUQ1v8imN80Frvvy1DIdA1QOW4hIJvt1GbCaS6TTC3eO9/fO
+# r22hHk0IBt+LtmSeA/rdFsnwT4Y4SY4mebZZePHH9c+KreM64DAP61rLodKQCw14
+# jbPTlQRSelbJpb+Vmo7q1sieuCY5US2KsXG/4P/ENEJFnwH+ib671IjN7L4AISzt
+# BoKY81CNMBSziqMpdCwrAiXBQhBHdKUG28MhrxS1gB564h+fo9tMrV5pe6Jp60Sa
+# Wn5aQzu/nWR6z+gUR9mk5SdjBow+Liykxd/2o5wT8AmJ6XE/vGd7lK8MnuoTeJ65
+# WQOsMd7MyB4tP3CV9/r+JESfPExxK3ybfWp1cAigtzpGII2fUM0sx43Wd7w0Ugfp
+# OjmGOUKpshp6zJAqG+NNbupqk5vHAiddvHHRrZGLF7qbc0jcdQyxygyxQLe5Quu3
+# M/bZ5+b4T+4xT/b0hmU4WmiHV8h3OF6U6OvIU2+gJ8NtRSkl+Jz/nhhU5hhNh2Ad
+# TB108wYNMYET2xxoxtEPL5Sb0rX07I4lEGPpbwAcP1jds2+pgeB1pYcxghnUMIIZ
+# 0AIBATBsMFwxCzAJBgNVBAYTAkJFMRkwFwYDVQQKExBHbG9iYWxTaWduIG52LXNh
+# MTIwMAYDVQQDEylHbG9iYWxTaWduIEdDQyBSNDUgRVYgQ29kZVNpZ25pbmcgQ0Eg
+# MjAyMAIMW9aRAzD9l8BmlQzAMA0GCWCGSAFlAwQCAQUAoHwwEAYKKwYBBAGCNwIB
+# DDECMAAwGQYJKoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEO
+# MAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkEMSIEIOCC1Ng/+1KXcFFDd3aLoI89
+# KnbJr97009Nk7x/IzuJwMA0GCSqGSIb3DQEBAQUABIICAHm24f9tLMlRh4HYFgKz
+# 9j99Ab2PSx/3yQULrox5C3Ok+nkoDoxYwiIOD5pY1PotHX59so/1F6yDcNx5G3HU
+# yIY4Z7T1WzZBBDT9TA914n+P0zZk+GzByovwo/29r28zhcUUSpJkuHufmA1UbHmS
+# gwd9LF/yBbzw72fyi6sZtC0HKu3oz7BEBq6bff63gQtUQR9JgDEpV6taGGrookVn
+# IY5qYeYUWu/UKfuVxDC1FpPklFFCaVFXIwehS+DkharJYJuQcC9k890KSVxWD6dh
+# TRTUNTL9af/k+7IDYYFedG6y0NKUbZn+ooUhVX1omEJ42h2WAIukQVuljqvDb8pL
+# SMNFOl3+Bi9U6vK07rkQXbVlozwZroopMZtxGGr7CW9VwpOgCf+E4lbZQWJkh7Lt
+# Ip0Qj+Dlp/ub9gXeNWwUepx/zrFx7gnP1tfdk2niexRg3IHS0GuOJOv9ZMVwurQr
+# imzLXpWT5F/RbeQbJQkJkgcMzlr3P3z2AyPF7co01K9rvTXMGNdq5JIdMIjZ4BTS
+# 82S0TXAAaBBqDFhyf7uyXlcMb0OMTr8EbQwTMBIDzv99kmnq8oM18ajaRH/DjFmL
+# zw4ZGsMf3g8EuNK6r/wIMXirOpjy7fupGCUMRwEpTCFbjqKc+XUUKli3V/yBbatb
+# HWAzdQUk04Tqc6OzEOczVJDQoYIWuzCCFrcGCisGAQQBgjcDAwExghanMIIWowYJ
+# KoZIhvcNAQcCoIIWlDCCFpACAQMxDTALBglghkgBZQMEAgEwgd8GCyqGSIb3DQEJ
+# EAEEoIHPBIHMMIHJAgEBBgsrBgEEAaAyAgMBAjAxMA0GCWCGSAFlAwQCAQUABCAN
+# mKAxiFkvF4wYq4EC0Z6qC3XFJwEW5ytTLq8t0IDjBQIUBGI0/pk5aEcNgyhXd16b
+# zS/umCMYDzIwMjYwMzI3MTIxNzE1WjADAgEBoFikVjBUMQswCQYDVQQGEwJCRTEZ
+# MBcGA1UECgwQR2xvYmFsU2lnbiBudi1zYTEqMCgGA1UEAwwhR2xvYmFsc2lnbiBU
+# U0EgZm9yIENvZGVTaWduMSAtIFI2oIISSzCCBmMwggRLoAMCAQICEAEACyAFs5QH
+# Yts+NnmUm6kwDQYJKoZIhvcNAQEMBQAwWzELMAkGA1UEBhMCQkUxGTAXBgNVBAoT
+# EEdsb2JhbFNpZ24gbnYtc2ExMTAvBgNVBAMTKEdsb2JhbFNpZ24gVGltZXN0YW1w
+# aW5nIENBIC0gU0hBMzg0IC0gRzQwHhcNMjUwNDExMTQ0NzM5WhcNMzQxMjEwMDAw
+# MDAwWjBUMQswCQYDVQQGEwJCRTEZMBcGA1UECgwQR2xvYmFsU2lnbiBudi1zYTEq
+# MCgGA1UEAwwhR2xvYmFsc2lnbiBUU0EgZm9yIENvZGVTaWduMSAtIFI2MIIBojAN
+# BgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAolvEqk1J5SN4PuCF6+aqCj7V8qyo
+# p0Rh94rLmY37Cn8er80SkfKzdJHJk3Tqa9QY4UwV6hedXfSb5gk0Xydy3MNEj1qE
+# +ZomPEcjC7uRtGdfB/PtnieWJzjtPVUlmEPrUMsoFU7woJScRV1W6/6efi2BySHX
+# shZ30V1EDZ2lKQ0DK3q3bI4sJE/5n/dQy8iL4hjTaS9v0YQy5RJY+o1NWhxP/HsN
+# um67Or4rFDsGIE85hg5r4g3CXFuiqWvlNmPbCBWgdxp/PCqY0Lie04DuKbDwRd6n
+# rm5AH5oIRJyFUjLvG4HO0L1UXYMuJ6J1JzO438RA0mJRvU2ZwbI6yiFHaS0x3SgF
+# akvhELLn4tmwngYPj+FDX3LaWHnni/MGJXRxnN0pQdYJqEYhKUlrMH9+2Klndcz/
+# 9yXYGEywTt88d3y+TUFvZlAA0BMOYMMrYFQEptlRg2DYrx5sWtX1qvCzk6sEBLRV
+# PEbE0i+J01ILlBzRpcJusZUQyGK2RVSOFfXPAgMBAAGjggGoMIIBpDAOBgNVHQ8B
+# Af8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwgwHQYDVR0OBBYEFIBDTPy6
+# bR0T0nUSiAl3b9vGT5VUMFYGA1UdIARPME0wCAYGZ4EMAQQCMEEGCSsGAQQBoDIB
+# HjA0MDIGCCsGAQUFBwIBFiZodHRwczovL3d3dy5nbG9iYWxzaWduLmNvbS9yZXBv
+# c2l0b3J5LzAMBgNVHRMBAf8EAjAAMIGQBggrBgEFBQcBAQSBgzCBgDA5BggrBgEF
+# BQcwAYYtaHR0cDovL29jc3AuZ2xvYmFsc2lnbi5jb20vY2EvZ3N0c2FjYXNoYTM4
+# NGc0MEMGCCsGAQUFBzAChjdodHRwOi8vc2VjdXJlLmdsb2JhbHNpZ24uY29tL2Nh
+# Y2VydC9nc3RzYWNhc2hhMzg0ZzQuY3J0MB8GA1UdIwQYMBaAFOoWxmnn48tXRTkz
+# pPBAvtDDvWWWMEEGA1UdHwQ6MDgwNqA0oDKGMGh0dHA6Ly9jcmwuZ2xvYmFsc2ln
+# bi5jb20vY2EvZ3N0c2FjYXNoYTM4NGc0LmNybDANBgkqhkiG9w0BAQwFAAOCAgEA
+# t6bHSpl2dP0gYie9iXw3Bz5XzwsvmiYisEjboyRZin+jqH26IFq7fQMIrN5VdX8K
+# Gl5pEe21b8skPfUctiroo6QS5oWESl4kzZow2iJ/qJn76TkvL+v2f4mHolGLBwyD
+# m74fXr68W63xuiYSpnbf7NYPyBaHI7zJ/ErST4bA00TC+ftPttS+G/MhNUaKg34y
+# aJ8Z6AENnPdCB8VIrt/sqd6R1k89Ojx1jL36QBEPUr2dtIIlS3Ki74CU15YTvG+X
+# xt9cwE+0Gx/qRQv8YbF+UcsdgYU4jNRZB0kTV3Bsd3lyIWmt8DT4RQj9LQ1ILOpq
+# G/Czwd9q9GJL6jSJeSq1AC4ZocVMuqcYd/D9JpIML9BQ/wk5lgJkgXEc1gRgPsDs
+# U9zz36JymN1+Yhvx0Vr67jr0Qfqk3V0z6/xVmEAJKafTeIfD9hQchjiGkyw3EKNi
+# yHyM37rdK/BsTSx0rB3MHdqE9/dHQX5NUOQCWUvhkWy10u71yzGKWnbAWQ6NNuq9
+# ftcwYFTmcyo5YbFwzfkyS+Y78+O9utqgi6VoE2NzVJbucqGLZtJFJzGJD7xe/rqU
+# LwYHeQ3HPSnNCagb6jqBeFSnXTx0GbuYuk3jA51dQNtsogVAGXCqHsh62QVAl/ga
+# dTfcRaMpIWAc3CPup3x19dDApspmRyOVzXBUtsiCWsIwggZZMIIEQaADAgECAg0B
+# 7BySQN79LkBdfEd0MA0GCSqGSIb3DQEBDAUAMEwxIDAeBgNVBAsTF0dsb2JhbFNp
+# Z24gUm9vdCBDQSAtIFI2MRMwEQYDVQQKEwpHbG9iYWxTaWduMRMwEQYDVQQDEwpH
+# bG9iYWxTaWduMB4XDTE4MDYyMDAwMDAwMFoXDTM0MTIxMDAwMDAwMFowWzELMAkG
+# A1UEBhMCQkUxGTAXBgNVBAoTEEdsb2JhbFNpZ24gbnYtc2ExMTAvBgNVBAMTKEds
+# b2JhbFNpZ24gVGltZXN0YW1waW5nIENBIC0gU0hBMzg0IC0gRzQwggIiMA0GCSqG
+# SIb3DQEBAQUAA4ICDwAwggIKAoICAQDwAuIwI/rgG+GadLOvdYNfqUdSx2E6Y3w5
+# I3ltdPwx5HQSGZb6zidiW64HiifuV6PENe2zNMeswwzrgGZt0ShKwSy7uXDycq6M
+# 95laXXauv0SofEEkjo+6xU//NkGrpy39eE5DiP6TGRfZ7jHPvIo7bmrEiPDul/bc
+# 8xigS5kcDoenJuGIyaDlmeKe9JxMP11b7Lbv0mXPRQtUPbFUUweLmW64VJmKqDGS
+# O/J6ffwOWN+BauGwbB5lgirUIceU/kKWO/ELsX9/RpgOhz16ZevRVqkuvftYPbWF
+# +lOZTVt07XJLog2CNxkM0KvqWsHvD9WZuT/0TzXxnA/TNxNS2SU07Zbv+GfqCL6P
+# SXr/kLHU9ykV1/kNXdaHQx50xHAotIB7vSqbu4ThDqxvDbm19m1W/oodCT4kDmcm
+# x/yyDaCUsLKUzHvmZ/6mWLLU2EESwVX9bpHFu7FMCEue1EIGbxsY1TbqZK7O/fUF
+# 5uJm0A4FIayxEQYjGeT7BTRE6giunUlnEYuC5a1ahqdm/TMDAd6ZJflxbumcXQJM
+# YDzPAo8B/XLukvGnEt5CEk3sqSbldwKsDlcMCdFhniaI/MiyTdtk8EWfusE/VKPY
+# dgKVbGqNyiJc9gwE4yn6S7Ac0zd0hNkdZqs0c48efXxeltY9GbCX6oxQkW2vV4Z+
+# EDcdaxoU3wIDAQABo4IBKTCCASUwDgYDVR0PAQH/BAQDAgGGMBIGA1UdEwEB/wQI
+# MAYBAf8CAQAwHQYDVR0OBBYEFOoWxmnn48tXRTkzpPBAvtDDvWWWMB8GA1UdIwQY
+# MBaAFK5sBaOTE+Ki5+LXHNbH8H/IZ1OgMD4GCCsGAQUFBwEBBDIwMDAuBggrBgEF
+# BQcwAYYiaHR0cDovL29jc3AyLmdsb2JhbHNpZ24uY29tL3Jvb3RyNjA2BgNVHR8E
+# LzAtMCugKaAnhiVodHRwOi8vY3JsLmdsb2JhbHNpZ24uY29tL3Jvb3QtcjYuY3Js
+# MEcGA1UdIARAMD4wPAYEVR0gADA0MDIGCCsGAQUFBwIBFiZodHRwczovL3d3dy5n
+# bG9iYWxzaWduLmNvbS9yZXBvc2l0b3J5LzANBgkqhkiG9w0BAQwFAAOCAgEAf+KI
+# 2VdnK0JfgacJC7rEuygYVtZMv9sbB3DG+wsJrQA6YDMfOcYWaxlASSUIHuSb99ak
+# DY8elvKGohfeQb9P4byrze7AI4zGhf5LFST5GETsH8KkrNCyz+zCVmUdvX/23oLI
+# t59h07VGSJiXAmd6FpVK22LG0LMCzDRIRVXd7OlKn14U7XIQcXZw0g+W8+o3V5SR
+# GK/cjZk4GVjCqaF+om4VJuq0+X8q5+dIZGkv0pqhcvb3JEt0Wn1yhjWzAlcfi5z8
+# u6xM3vreU0yD/RKxtklVT3WdrG9KyC5qucqIwxIwTrIIc59eodaZzul9S5YszBZr
+# GM3kWTeGCSziRdayzW6CdaXajR63Wy+ILj198fKRMAWcznt8oMWsr1EG8BHHHTDF
+# UVZg6HyVPSLj1QokUyeXgPpIiScseeI85Zse46qEgok+wEr1If5iEO0dMPz2zOpI
+# J3yLdUJ/a8vzpWuVHwRYNAqJ7YJQ5NF7qMnmvkiqK1XZjbclIA4bUaDUY6qD6mxy
+# YUrJ+kPExlfFnbY8sIuwuRwx773vFNgUQGwgHcIt6AvGjW2MtnHtUiH+Pvafnzka
+# rqzSL3ogsfSsqh3iLRSd+pZqHcY8yvPZHL9TTaRHWXyVxENB+SXiLBB+gfkNlKd9
+# 8rUJ9dhgckBQlSDUQ0S++qCV5yBZtnjGpGqqIpswggWDMIIDa6ADAgECAg5F5rsD
+# gzPDhWVI5v9FUTANBgkqhkiG9w0BAQwFADBMMSAwHgYDVQQLExdHbG9iYWxTaWdu
+# IFJvb3QgQ0EgLSBSNjETMBEGA1UEChMKR2xvYmFsU2lnbjETMBEGA1UEAxMKR2xv
+# YmFsU2lnbjAeFw0xNDEyMTAwMDAwMDBaFw0zNDEyMTAwMDAwMDBaMEwxIDAeBgNV
+# BAsTF0dsb2JhbFNpZ24gUm9vdCBDQSAtIFI2MRMwEQYDVQQKEwpHbG9iYWxTaWdu
+# MRMwEQYDVQQDEwpHbG9iYWxTaWduMIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIIC
+# CgKCAgEAlQfoc8pm+ewUyns89w0I8bRFCyyCtEjG61s8roO4QZIzFKRvf+kqzMaw
+# iGvFtonRxrL/FM5RFCHsSt0bWsbWh+5NOhUG7WRmC5KAykTec5RO86eJf094YwjI
+# ElBtQmYvTbl5KE1SGooagLcZgQ5+xIq8ZEwhHENo1z08isWyZtWQmrcxBsW+4m0y
+# BqYe+bnrqqO4v76CY1DQ8BiJ3+QPefXqoh8q0nAue+e8k7ttU+JIfIwQBzj/ZrJ3
+# YX7g6ow8qrSk9vOVShIHbf2MsonP0KBhd8hYdLDUIzr3XTrKotudCd5dRC2Q8YHN
+# V5L6frxQBGM032uTGL5rNrI55KwkNrfw77YcE1eTtt6y+OKFt3OiuDWqRfLgnTah
+# b1SK8XJWbi6IxVFCRBWU7qPFOJabTk5aC0fzBjZJdzC8cTflpuwhCHX85mEWP3fV
+# 2ZGXhAps1AJNdMAU7f05+4PyXhShBLAL6f7uj+FuC7IIs2FmCWqxBjplllnA8DX9
+# ydoojRoRh3CBCqiadR2eOoYFAJ7bgNYl+dwFnidZTHY5W+r5paHYgw/R/98wEfmF
+# zzNI9cptZBQselhP00sIScWVZBpjDnk99bOMylitnEJFeW4OhxlcVLFltr+Mm9wT
+# 6Q1vuC7cZ27JixG1hBSKABlwg3mRl5HUGie/Nx4yB9gUYzwoTK8CAwEAAaNjMGEw
+# DgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0OBBYEFK5sBaOT
+# E+Ki5+LXHNbH8H/IZ1OgMB8GA1UdIwQYMBaAFK5sBaOTE+Ki5+LXHNbH8H/IZ1Og
+# MA0GCSqGSIb3DQEBDAUAA4ICAQCDJe3o0f2VUs2ewASgkWnmXNCE3tytok/oR3jW
+# ZZipW6g8h3wCitFutxZz5l/AVJjVdL7BzeIRka0jGD3d4XJElrSVXsB7jpl4FkMT
+# VlezorM7tXfcQHKso+ubNT6xCCGh58RDN3kyvrXnnCxMvEMpmY4w06wh4OMd+tgH
+# M3ZUACIquU0gLnBo2uVT/INc053y/0QMRGby0uO9RgAabQK6JV2NoTFR3VRGHE3b
+# mZbvGhwEXKYV73jgef5d2z6qTFX9mhWpb+Gm+99wMOnD7kJG7cKTBYn6fWN7P9Bx
+# gXwA6JiuDng0wyX7rwqfIGvdOxOPEoziQRpIenOgd2nHtlx/gsge/lgbKCuobK1e
+# bcAF0nu364D+JTf+AptorEJdw+71zNzwUHXSNmmc5nsE324GabbeCglIWYfrexRg
+# emSqaUPvkcdM7BjdbO9TLYyZ4V7ycj7PVMi9Z+ykD0xF/9O5MCMHTI8Qv4aW2Zla
+# tJlXHKTMuxWJU7osBQ/kxJ4ZsRg01Uyduu33H68klQR4qAO77oHl2l98i0qhkHQl
+# p7M+S8gsVr3HyO844lyS8Hn3nIS6dC1hASB+ftHyTwdZX4stQ1LrRgyU4fVmR3l3
+# 1VRbH60kN8tFWk6gREjI2LCZxRWECfbWSUnAZbjmGnFuoKjxguhFPmzWAtcKZ4MF
+# WsmkEDGCA0kwggNFAgEBMG8wWzELMAkGA1UEBhMCQkUxGTAXBgNVBAoTEEdsb2Jh
+# bFNpZ24gbnYtc2ExMTAvBgNVBAMTKEdsb2JhbFNpZ24gVGltZXN0YW1waW5nIENB
+# IC0gU0hBMzg0IC0gRzQCEAEACyAFs5QHYts+NnmUm6kwCwYJYIZIAWUDBAIBoIIB
+# LTAaBgkqhkiG9w0BCQMxDQYLKoZIhvcNAQkQAQQwKwYJKoZIhvcNAQk0MR4wHDAL
+# BglghkgBZQMEAgGhDQYJKoZIhvcNAQELBQAwLwYJKoZIhvcNAQkEMSIEIN/TyF63
+# EnCprHLO+4Dc77Ai64EpxveiaSykxbTPgv1EMIGwBgsqhkiG9w0BCRACLzGBoDCB
+# nTCBmjCBlwQgcl7yf0jhbmm5Y9hCaIxbygeojGkXBkLI/1ord69gXP0wczBfpF0w
+# WzELMAkGA1UEBhMCQkUxGTAXBgNVBAoTEEdsb2JhbFNpZ24gbnYtc2ExMTAvBgNV
+# BAMTKEdsb2JhbFNpZ24gVGltZXN0YW1waW5nIENBIC0gU0hBMzg0IC0gRzQCEAEA
+# CyAFs5QHYts+NnmUm6kwDQYJKoZIhvcNAQELBQAEggGAnC8eyfedflV/gMWxF3vH
+# tLSrMVsiHW5+P2hQfYqc2WskdP2RgHNcEWZtKZ/p8MdmocW9SbuxqBOH7i1L7aUZ
+# 2uPOsZLCP/41oZKqIgJfSfWrf+8V9rAaUbfK5gFBcrJP93J56A//zps16sHy2igS
+# +CmaaGXPXM7tZOsRcnJ4zeUKS8/d8EDkAyMv7E0AbHdYIGAiTGltiOFRt+jbWbBz
+# GirlMGpFlrT606PRO2day+rzMocM2aHNjQNfvoQCf00qF17Kj85Fwr68X8uwdPJD
+# 6TcLBxTZ2go7EjrGzLja3L2OE/Y4mLcQJjBC/2wEMfs1OdLpHh5HsD800BSgnMDx
+# 3J3/0A58HZwF1Evvv6SS/4VUowx6IQ3NbTP80ozfFa5cjAXX/AcpZnH4FA/mlnFA
+# vKsVDsUYzLURB7k03ba8S3X4mbvlFIzHbZ9NQI+qd7HBVELn240nk5B7pR+kE4uJ
+# BzP/47Da+/aP367pPEhqEb2yA60ykV9mwr2LKm1LGPmA
 # SIG # End signature block
